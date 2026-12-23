@@ -1,6 +1,6 @@
 # Adding a New Platform to SONiC
 
-(简体中文精简版：[NEW_PLATFORM_GUIDE.zh-CN.md](NEW_PLATFORM_GUIDE.zh-CN.md))
+(简体中文版：[NEW_PLATFORM_GUIDE.zh-CN.md](NEW_PLATFORM_GUIDE.zh-CN.md))
 
 With the Accton ECS5550-30X as a worked example
 
