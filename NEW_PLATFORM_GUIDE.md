@@ -1,5 +1,7 @@
 # Adding a New Platform to SONiC
 
+(简体中文精简版：[NEW_PLATFORM_GUIDE.zh-CN.md](NEW_PLATFORM_GUIDE.zh-CN.md))
+
 With the Accton ECS5550-30X as a worked example
 
 How to read this document:
@@ -8,8 +10,9 @@ How to read this document:
   and the terms you'll meet.
 - **Part II – Procedure**: the general steps for bringing up a brand-new board.
 - **Part III – What to request from the vendor**: a checklist.
-- **Part IV – Worked example**: the ECS5550-30X on
-  `MarvellEmbeddedProcessors/marvell-sonic-buildimage` (branch `rls-202511.01`),
+- **Part IV – Worked examples**: the ECS5550-30X (Aldrin2, vendor image
+  available) and the ECS4655-30T/30P/54T/54P (AC5X, built from specs and a
+  reference board) on `MarvellEmbeddedProcessors/marvell-sonic-buildimage`,
   mapped step by step onto Part II, with the problems we hit.
 - **Appendix**: files referenced.
 
@@ -167,7 +170,11 @@ format is vendor-specific:
 - Marvell: `hwId`, plus `SAI-*.xml`, `ASK-Board/L1/PP-*.xml` and `profile.ini`.
 - Broadcom: `*.config.bcm`.
 
-They're tied to the SAI release that generated them.
+They're tied to the SAI release that generated them. Marvell's libsai checks
+each XML against a `.md5` file next to it. The value is
+`md5( md5hex(xml) + "PresteraSaiMd5Secret" )`, written as exactly 32 hex
+characters with **no trailing newline**. A wrong or newline-terminated `.md5`
+makes syncd fail with `XML_PARSER_RET_CODE_INTEGRITY_FAILED`.
 
 **port_config.ini**
 Maps SONiC port names (`Ethernet0`…) to ASIC lanes, alias, speed, FEC and
@@ -249,7 +256,17 @@ Data that comes from the **hardware design** (schematics or the vendor):
   controller, temperature sensor, and the system EEPROM (base MAC lives here;
   SONiC reads it via `decode-syseeprom`).
 - CPLD register map: SFP presence/reset/LP-mode, LEDs, fan PWM, PSU status,
-  reset cause, watchdog.
+  reset cause, watchdog. Get it **per model**: models of one family can use
+  different CPLD maps (ECS4655 30-port vs 54-port).
+- Which parts exist at all: fixed vs hot-swap fans, PSU monitoring or none.
+  Turn off pmon daemons for hardware that isn't there (`skip_psud`, …).
+
+No vendor ASIC config? Start from the ASIC vendor's reference board for the
+same chip (e.g. `arm64-marvell_rd98DX35xx-r0` for AC5X): change the
+MAC→PHY map, PHY addresses, SMI/XSMI bus, MPP pins and LED stream to your
+board, drop ports that don't exist (from the SAI port list too), and re-sign
+the XMLs (Part I, `sai.profile`). If a working image for a sibling board exists,
+compare section by section with its XMLs.
 
 The whole `device/` tree is packed by `sonic-device-data` into
 `/usr/share/sonic/device/` in the image. No `.mk` change is needed for it.
@@ -292,6 +309,11 @@ Ways to reduce the work:
 Kernel (`src/sonic-linux-kernel`):
 - Enable any missing SoC / eMMC / Ethernet / i2c / SPI / GPIO options via
   `patch/kconfig-inclusions` (and `config.local/<arch>/config.sonic`).
+- Check DMA limits of the SoC. Vendor kernels often carry patches (bounce
+  pools, reserved memory) that the SONiC kernel lacks; the dtb properties for
+  them are then ignored silently. Symptom on AC5X: `mmcblk0: ... 0 B`, no
+  partitions, "Gave up waiting for root file system device". Test with `mem=2G`
+  to confirm, then fix with a kernel command-line option or a kernel patch.
 - Add vendor kernel patches under `patches-sonic/` if the board needs them.
 - Out-of-tree drivers go in the platform package (§6), built against the
   SONiC kernel headers.
@@ -308,7 +330,18 @@ arm (U-Boot):
    Without an entry, the installer falls back to defaults (another board's dtb
    and addresses), and the board won't boot.
 4. Verify the U-Boot env location (`/proc/mtd`, vendor docs) before the
-   installer writes it. A wrong `fw_env.config` can corrupt the env.
+   installer writes it. A wrong `fw_env.config` can corrupt the env. Keep the
+   SPI partition table in your dtb the same as ONIE's, so `/dev/mtdN` means
+   the same thing in ONIE and in SONiC. The installer sends all `fw_setenv`
+   output to `/dev/null`; print the result (`fw_printenv sonic_version_1
+   fit_name`) at the end of the install so a failed write is visible.
+5. Disk layout: set `demo_part` and the partition logic for the board. Without
+   it the installer falls back to `default_platform.conf`, which appends an
+   msdos partition of a fixed size and can fail with "location … outside of the
+   device". Keep the partitions ONIE owns (e.g. `ONIE-BOOT`, `ONIE-TIP-CA-CERT`)
+   and create the ones a new box doesn't have yet.
+6. Board-specific U-Boot steps that must run before Linux, such as disabling a
+   CPLD watchdog (`plat_init`), go into `bootcmd` from the installer.
 
 x86 (GRUB):
 - No dtb/FIT. `installer.conf` sets `CONSOLE_SPEED`, and optionally
@@ -327,8 +360,16 @@ Build:
   `SONIC_CONFIG_BUILD_JOBS = 8`.
 - `make configure PLATFORM=<asic> PLATFORM_ARCH=<arch>`, then
   `make target/sonic-<asic>-<arch>.bin`.
-- Commit local build-system fixes to a branch. Uncommitted patches and
-  `config.user` won't follow the repo to another build server.
+- Commit local build-system fixes. Uncommitted patches and `config.user`
+  won't follow the repo to another build server, and any modified tracked file
+  adds `-dirty-<timestamp>` to the image version.
+- `make` doesn't rebuild what it thinks is current:
+  - an old `target/sonic-<asic>-<arch>.bin` from another board is "up to date";
+  - the rootfs (`target/*__rfs.squashfs`) doesn't depend on `device/` files.
+  Move these targets aside after changing device folders or switching boards.
+- Stop a build completely (all `make`, slave containers, QEMU binfmt helper)
+  before starting another in the same tree. A late `binfmt --uninstall` breaks
+  arm64 emulation for the new build (`Exec format error`).
 
 ## 8. Bring-up order and checks
 
@@ -358,6 +399,15 @@ Tips:
   at the prompt boots the previous image.
 - Record every value you take from the vendor (addresses, i2c buses, lane map)
   and where it came from.
+- ONIE keeps `/tmp` in RAM. Copying a 1 GB image there and installing from it
+  can run ONIE out of memory; install from an HTTP URL instead.
+- Debug a boot by hand at the U-Boot prompt: `run sonic_boot_load`, set
+  `bootargs` yourself, `bootm ${fit_addr}#<conf>`. Type short `setenv` lines;
+  long pastes lose characters on a serial console. Drop `panic=` while
+  debugging: with any `panic=` argument the Debian initramfs reboots or halts
+  instead of opening the `(initramfs)` shell.
+- Check that the system EEPROM really holds ONIE TLV data (`onie-syseeprom` in
+  ONIE). Without it `syseepromd` fails and the base MAC falls back to U-Boot.
 
 ## 9. Upstreaming (optional)
 
@@ -385,14 +435,18 @@ SONiC branch and become unusable as soon as you move.
 
 ### 10.2 Hardware design
 - [ ] Schematics, or at least: port→lane map, lane polarity/swap, i2c tree,
-      CPLD register map, EEPROM address and format (TLV).
+      CPLD register map **for every model**, EEPROM address and format (TLV).
+- [ ] Fans fixed or hot-swap, PSU monitoring available or not.
 - [ ] Hardware spec / block diagram (CPU, RAM, ASIC, management PHY).
 
 ### 10.3 Boot
 - [ ] Device tree **source** (`.dts`) for the board, plus any kernel patches it needs.
 - [ ] U-Boot env layout: the `fw_env.config` line and the MTD partition map.
 - [ ] RAM size and safe load addresses for FIT, kernel, dtb and initrd.
-- [ ] Boot storage (eMMC / SATA / USB), device path, partition expectations.
+- [ ] Boot storage (eMMC / SATA / USB), device path, partition layout ONIE expects
+      (which partitions belong to ONIE and must be kept).
+- [ ] SoC DMA limits and any vendor kernel patches for them.
+- [ ] Watchdog: how and when it must be disabled during boot.
 - [ ] Console port and baud rate, how to reach the U-Boot prompt, and how to recover.
 - [ ] Required kernel command-line arguments (e.g. hugepages, `pci=pcie_bus_safe`).
 - [ ] Required kernel config options (SoC, eMMC, Ethernet, i2c, SPI, GPIO).
@@ -422,11 +476,12 @@ SONiC branch and become unusable as soon as you move.
 
 ### 10.6 Support
 - [ ] Known issues and test results for their image.
+- [ ] How to program the system EEPROM (TLV fields, write-protect control).
 - [ ] Contact for SAI questions (`hwId`, config schema changes between releases).
 
 ---
 
-# Part IV – Worked example: Accton ECS5550-30X
+# Part IV – Worked examples: Accton ECS5550-30X and ECS4655
 
 ## 11. The situation
 
@@ -438,13 +493,12 @@ SONiC branch and become unusable as soon as you move.
 | ASIC | Marvell Aldrin2 (`hwId=ALDRIN2`) |
 | Vendor image on the box | SONiC `Lite-1.10.0-rc1_202405_arm64_ols` (202405, Debian 12, kernel 6.1.0-22-2), syncd/swss Up |
 | Vendor SAI | `mrvllibsai 1.15.1-1` (SAI 1.15.1, Release P5.0.0) |
-| Target tree | `marvell-sonic-buildimage` `rls-202511.01`: Debian 13, kernel 6.12.41, Marvell SAI 1.17.1-21, sairedis headers SAI 1.17.5 |
+| Target tree | `marvell-sonic-buildimage`: Debian 13, kernel 6.12.41, Marvell SAI 1.17.1-21, sairedis headers SAI 1.17.5 |
 
 This is the **easy case** from §4: a working vendor SONiC image was on the box,
 so most inputs could be copied from it instead of requested.
 
-Status (2026-11-13): device folder, FIT entry and installer case are written
-and statically verified. **Not yet built, not yet booted.**
+Status: device folder, FIT entry and installer case written; the image builds.
 
 ## 12. Mapping Part II to what was done
 
@@ -554,7 +608,7 @@ type `run sonic_image_2` at the U-Boot prompt to boot the vendor image. Then fol
 | SSH login failed | Password case differed | Confirm credentials; stop after 2 failures to avoid lockout |
 | `dpkg-deb` error on syncd re-pack | `Conffiles:` continuation lines left in control | Strip the whole block |
 | Board not offered by installer | `platform_asic` ≠ `TARGET_MACHINE` | Use the tree's ASIC name, not the vendor's |
-| `.md5` ≠ `md5sum` of XML | Marvell-specific checksum | Copy as-is |
+| `.md5` ≠ `md5sum` of XML | Marvell-specific checksum | Copy as-is, or re-sign with the scheme in Part I |
 | Vendor kernel modules unusable | Built for 6.1.0-22-2; tree uses 6.12.41 (vermagic) | Ask for driver **source** |
 | SAI version gap | Vendor 1.15.1 vs tree headers 1.17.5 | Match the branch to the SAI, or get a newer SAI |
 | No boot config for the board | Installer `case` had no entry → wrong dtb/addresses | Add the board to `platform_<arch>.conf` and `sonic_fit.its` |
@@ -570,15 +624,57 @@ Open risks for this bring-up:
 - The dtb was made for kernel 6.1. The Accton CPLD nodes have no driver on 6.12.
 - No fan/PSU/SFP/LED support until the platform drivers are rebuilt from source (§6).
 
+## 15. Second example: Accton ECS4655-30T/30P/54T/54P (AC5X)
+
+### 15.1 The situation
+
+| Item | Value |
+|---|---|
+| Boards | ECS4655-30T/30P (24x2.5G + 6xSFP28), 54T/54P (32x1G + 16x2.5G + 6xSFP28); ECS4155 is the same hardware with an L2 feature set |
+| ONIE platform strings | `arm64-accton_ecs4655_{30t,30p,54t,54p}-r0` |
+| SoC / ASIC | Marvell AC5X (98DX35xx), switch and dual Cortex-A55 in one chip, 4 GB RAM, 16 GB eMMC |
+| SAI | Marvell `mrvllibsai` 1.17.1-21 with `hwId=AC5XRD` |
+| Inputs | hardware spec, 54-port CPLD spec, the vendor's ECOS source, Marvell's AC5X reference board, later a vendor SONiC installer for the 30T/30P |
+
+This is the **hard case** from §4: at the start there was no working SONiC
+image, so the device folders, dtb and platform package were written, and
+corrected when the vendor installer arrived.
+
+### 15.2 What was done
+
+| Part II step | ECS4655 |
+|---|---|
+| §5 Device folder | Generated by a script from the AC5X reference board: PHY map, SMI/XSMI bus, LED stream, SAI port list per model, re-signed `.md5` |
+| §6 Platform package | One source directory, four packages. Python `sonic_platform` talks to the CPLD over SMBus (no kernel modules); a fan-control service |
+| §7 Kernel | Not changed; eMMC fixed with a kernel command-line option (below) |
+| §7 Boot | dtb from the reference board (SPI partitions as in ONIE), FIT entry, installer case with `demo_part=3`, ONIE-TIP-CA-CERT partition, `plat_init` watchdog |
+| §7 SAI | Marvell SAI as shipped in the tree |
+
+### 15.3 Problems met and lessons learned
+
+| Problem | Cause | Fix / lesson |
+|---|---|---|
+| ONIE out of memory during install | Image copied to ONIE `/tmp` (RAM) | Install from an HTTP URL |
+| "location … outside of the device" | No partition logic for the board → generic msdos fallback | Board case with `demo_part=3`, sgdisk, keep ONIE partitions |
+| U-Boot booted the old image after install | Env write failed silently (`fw_setenv … > /dev/null`) | Print the env at the end of the install; check before reboot |
+| `mmcblk0: 0 B`, root not found | 6.12 eMMC driver switches to SDMA when RAM > 2 GB; SDMA fails on AC5X | `sdhci.debug_quirks=0x06000800 sdhci.debug_quirks2=0x8` keeps ADMA |
+| Kernel printed nothing after "Starting kernel" | `bootargs` pasted with lost characters (no `console=`) | Short `setenv` lines, `printenv` before `bootm` |
+| No `(initramfs)` shell | Any `panic=` argument disables it | Remove `panic=` while debugging |
+| syncd: `XML_PARSER_RET_CODE_INTEGRITY_FAILED` | `.md5` files ended with a newline | Write exactly 32 bytes |
+| Fans "Not Present" | 30-port CPLD differs from the 54-port spec; fans are fixed | Report fixed fans as present; use only fail and tach registers |
+| `syseepromd` FATAL | EEPROM held U-Boot HW-info data, not ONIE TLV | Program TLV with `onie-syseeprom -s`, keep write-protect on |
+| New build reused old image/rootfs | `make` saw the old `.bin` and rootfs as current | Move them aside |
+| Image version `-dirty-…` | A modified tracked file in the tree | Commit or revert before a release build |
+
 ---
 
 # Appendix – Files referenced
 
 | Path | Content |
 |---|---|
-| `ecs5550-save: docs/ecs5550-54x-202405/` | Notes from the first extract (ECS5550-54X, SAI 1.14.0-1): REPORT, COMPAT, BRANCH, BUILD |
-| `ecs5550-save: docs/SAI_EXTRACT_GUIDE.md` | How the SAI and board files were pulled from the vendor image |
-| `ecs5550-save: device/accton/arm64-accton_ecs5550_30x-r0/` | Vendor `ecs5550-30x.dtb`, `sonic_platform` whl, SAI/ASK XMLs from the 30X |
+| `docs/ecs5550-54x-202405/` | Notes from the first extract (ECS5550-54X, SAI 1.14.0-1): REPORT, COMPAT, BUILD |
+| `docs/SAI_EXTRACT_GUIDE.md` | How the SAI and board files were pulled from the vendor image |
+| `device/accton/arm64-accton_ecs5550_30x-r0/` | Vendor `ecs5550-30x.dtb`, `sonic_platform` whl, SAI/ASK XMLs from the 30X |
 | local `~/sai-extract-30x/` (removed) | Raw 30X extract: SAI 1.15.1-1 debs, mvcpss.ko, package lists, vendor `sonic_fit.its`, `ecs5550-54x.dtb` |
 | `~/marvell-sonic-buildimage/device/accton/arm64-accton_ecs5550_30x-r0/` | New device folder |
 | `~/marvell-sonic-buildimage/platform/marvell-prestera/sonic_fit.its` | FIT description (edited) |
